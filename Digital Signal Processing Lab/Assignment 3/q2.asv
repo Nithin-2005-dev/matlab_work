@@ -1,0 +1,12 @@
+N=input('Enter period:');
+xn=input('enter x[n]:'); %input first signal (e.g:- say [0.4 0.2 1.1 1.2 0.75])
+hn=input('enter h[n]:'); %input second signal (e.g: say [2 3 1 4 2])
+cn=[];
+m=0;
+for n=1:N
+    sum=0;
+    for k=1:N
+            m=(n-k)%N;
+            sum=sum+xn(n)*hn(m);
+    end
+    

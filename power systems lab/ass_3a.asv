@@ -1,0 +1,55 @@
+x1_initial = input("Enter initial x1: ");
+x2_initial = input("Enter initial x2: ");
+error = 0.001;
+x1_prev = x1_initial;
+x2_prev = x2_initial;
+x1_vals = [];
+x2_vals = [];
+iterations = [];
+x1_vals(1)=x1_initial;
+x2_vals(1)=x2_initial;
+iterations(1)=0;
+i = 2;
+error_x1=[];
+error_x2=[];
+while true
+    x1_next = 10 / (1 + x2_prev);
+    x2_next = 6 - x1_next;
+    x1_vals(i) = x1_next;
+    x2_vals(i) = x2_next;
+    iterations(i) = i-1;
+    error_x1(i)=abs(x1_next - x1_prev);
+    error_x2(i)=abs(x2_next - x2_prev);
+    if abs(x1_next - x1_prev) < error && abs(x2_next - x2_prev) < error
+        break;
+    end
+    x1_prev = x1_next;
+    x2_prev = x2_next;
+    i = i + 1;
+end
+fprintf('Converged in %d iterations\n', i);
+fprintf('x1 = %.4f\n', x1_next);
+fprintf('x2 = %.4f\n', x2_next);
+
+% Plotting
+%x1 and x2 vs iterations
+figure
+plot(iterations, x1_vals, 'r', 'LineWidth', 2);
+hold on;
+plot(iterations, x2_vals, 'b--', 'LineWidth', 2);
+xlabel('Iterations');
+ylabel('x1 and x2 values');
+title('Convergence of x1 and x2');
+legend('x1', 'x2');
+grid on;
+
+%x1 and x2 vs iterations
+figure
+plot(iterations, error_x1, 'r', 'LineWidth', 2);
+hold on;
+plot(iterations, error_x1, 'b--', 'LineWidth', 2);
+xlabel('Iterations');
+ylabel('x1 and x2 errors');
+title('errors vs iterations');
+legend('error of x1', 'errror of x2');
+grid on;

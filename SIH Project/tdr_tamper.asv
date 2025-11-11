@@ -1,0 +1,2 @@
+results = analyze_tdr_auto('L_km',1.5e-3,'C_km',7.5e-9,'total_length',000,'eol_ignore',false);
+analyze_results_summary_fixe(results);   % prints concise fault summary and puts tdr_summary in workspace

@@ -1,0 +1,4 @@
+range=input("enter range:");
+shift=input("enter shift:");
+n=-range-shift:1:range+shift;
+delta_n=[zeros(1,range) 1 zeros(1,10)]

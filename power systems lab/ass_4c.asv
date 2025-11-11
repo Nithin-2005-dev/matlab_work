@@ -1,0 +1,120 @@
+clc; clear all; close all;
+
+% Generator information matrix (kept as you provided)
+% Each row: [Pmax Pmin a b c]
+gen_info = [600 150 510 7.2 0.00142;
+            400 100 310 7.85 0.00194;
+            200  50  18  7.97 0.00482];
+
+% Extract limits and cost coeffs
+pmax = gen_info(:,1);
+pmin = gen_info(:,2);
+a    = gen_info(:,3);
+b    = gen_info(:,4);
+r    = gen_info(:,5);
+
+% B-loss matrix and scaling (kept as in your code)
+B = [0.0218 0.0093 0.0028;
+     0.0093 0.0228 0.0017;
+     0.0028 0.0031 0.0015];
+B = B ./ 100;                % scaling
+B0 = [0.0003; 0.0031; 0.0015];
+B00 = 0.00030523;
+
+% Initialization
+pd = 700;                    % demand (MW)
+tol = 0.01;                  % tolerance for |dp|
+ng = length(a);
+pn = zeros(ng,1);            % column vector of generator outputs
+dp = 200;                    % initial mismatch
+lambda = 8;                  % initial lambda guess
+k = 1;
+ft = []; 
+
+fprintf(' Iter   P1(MW)    P2(MW)    P3(MW)     Cost\n');
+
+% Iteration with loss-sensitivity & limit handling
+while (abs(dp) > tol)
+    % compute loss derivative: dPL/dPi = 2 * sum_n B(i,n)*P_n + B0(i)
+    dPLdP = 2 * (B * pn) + B0;    % ng x 1 vector (uses current pn)
+    
+    % update only free generators using economic condition with losses:
+    pn_new = pn;                  % temporary storage
+    for i = 1:ng
+            % Pi = ( lambda*(1 + dPLdPi) - b_i ) / (2*r_i)
+            pn_calc = ( lambda * (1 + dPLdP(i)) - b(i) ) / (2 * r(i));
+            % enforce limits and mark fixed if limit reached
+            if pn_calc < pmin(i)
+                pn_new(i) = pmin(i);
+                free(i) = false;  % fixed at lower limit
+            elseif pn_calc > pmax(i)
+                pn_new(i) = pmax(i);
+                free(i) = false;  % fixed at upper limit
+            else
+                pn_new(i) = pn_calc;
+            end
+            % already fixed earlier --> keep at its limit
+            pn_new(i) = pn(i);
+    end
+    
+    pn = pn_new;                   % accept updates
+    
+    % compute transmission losses PL = P * B * P + B0 * P + B00
+    for m=1:ng
+        for n=1:ng
+    pl =pl+ pn(n) * B(m,n) * pn + B0 * pn + B00; 
+        end
+        pl=
+    end
+    
+    % total generation and mismatch
+    pg = sum(pn);
+    dp = pd + pl - pg;
+    
+    % denominator for lambda update: sum_{free} (1 + dPLdPi)/(2*r_i)
+    idx_free = find(free);
+    if isempty(idx_free)
+        % no free generators left, cannot adjust lambda further
+        warning('All generators are at limits and mismatch remains. Exiting.');
+        break;
+    end
+    den = sum( (1 + dPLdP(idx_free)) ./ (2 * r(idx_free)) );
+    if abs(den) < eps
+        warning('Denominator too small -> stopping to prevent instability');
+        break;
+    end
+    
+    % lambda update (Newton-style)
+    lambda = lambda + dp / den;
+    
+    % compute total cost
+    f = sum( a + b .* pn + r .* (pn .^ 2) );
+    
+    % print and store
+    fprintf('%4d   %8.2f   %8.2f   %8.2f   %10.4f\n', k, pn(1), pn(2), pn(3), f);
+    ft(k) = f;
+    k = k + 1;
+end
+
+% convergence check
+if k > max_iter
+    warning('Reached maximum iterations (%d) without meeting tolerance.', max_iter);
+else
+    fprintf('Converged in %d iterations (|dp| = %.4f MW).\n', k-1, abs(dp));
+end
+
+% plot cost vs iterations
+if ~isempty(ft)
+    figure;
+    plot(1:length(ft), ft, '-o', 'LineWidth', 1.2);
+    xlabel('Iterations');
+    ylabel('Cost');
+    title('Cost Convergence');
+    grid on;
+end
+
+% show final results
+disp('Final generation (MW):');
+disp(pn);
+disp(['Final losses PL = ', num2str(pl)]);
+disp(['Final mismatch |dp| = ', num2str(abs(dp))]);

@@ -1,0 +1,491 @@
+function results = tdr_detect_reflections(simIn, varargin)
+% TDR_DETECT_REFLECTIONS  detect reflections in a TDR signal and estimate location
+%
+% (same usage and options as before...)
+%
+% See earlier message for full explanation of parameters/usage.
+
+% ------------------------
+% Parse inputs
+% ------------------------
+p = inputParser;
+addRequired(p,'simIn');
+addParameter(p,'fs',50e6,@(x) isnumeric(x) && isscalar(x) && x>0);
+addParameter(p,'L_total',5000,@(x) isnumeric(x) && isscalar(x) && x>0);
+addParameter(p,'v_manual',[],@(x) isempty(x) || (isnumeric(x) && isscalar(x) && x>0));
+addParameter(p,'minProm',6,@(x) isnumeric(x) && isscalar(x) && x>0);
+addParameter(p,'plotOn',true,@islogical);
+addParameter(p,'verbose',true,@islogical);
+parse(p,simIn,varargin{:});
+fs = p.Results.fs;
+L_total = p.Results.L_total;
+v_manual = p.Results.v_manual;
+minPromFactor = p.Results.minProm;
+doPlot = p.Results.plotOn;
+verbose = p.Results.verbose;
+
+% ------------------------
+% Extract signal & time
+% ------------------------
+if istimetable(simIn) || isstruct(simIn) || isa(simIn,'timeseries')
+    if isstruct(simIn)
+        if isfield(simIn,'simout') && (isstruct(simIn.simout) || isa(simIn.simout,'timeseries'))
+            src = simIn.simout;
+        else
+            src = simIn;
+        end
+    else
+        src = simIn;
+    end
+    if isa(src,'timeseries')
+        y = double(src.Data(:));
+        t = double(src.Time(:));
+    elseif isfield(src,'Time') && isfield(src,'Data')
+        t = double(src.Time(:));
+        y = double(src.Data(:));
+    elseif isfield(src,'time') && isfield(src,'signals') && isfield(src.signals,'values')
+        t = double(src.time(:));
+        y = double(src.signals.values(:));
+    else
+        error('Could not extract Time/Data from provided simIn. Provide vector + fs instead.');
+    end
+else
+    if ~isvector(simIn)
+        error('Numeric simIn must be a vector.');
+    end
+    y = double(simIn(:));
+    N = numel(y);
+    fs = p.Results.fs;
+    t = (0:N-1).' / fs;
+end
+
+N = numel(y);
+dt = 1/fs;
+
+% zero-mean
+y = y - median(y);
+
+% ------------------------
+% Envelope and noise estimate
+% ------------------------
+env = abs(hilbert(y));
+noiseFloor = median(env);
+promThreshold = max(minPromFactor * noiseFloor, 1e-9);
+
+% ------------------------
+% Find peaks (positive & negative)
+% ------------------------
+minDistSamples = max(1, round(0.5e-6 * fs));
+[pkPos,locPos] = findpeaks(env, 'MinPeakProminence', promThreshold, 'MinPeakDistance', minDistSamples);
+envNeg = abs(hilbert(-y));
+[pkNeg,locNeg] = findpeaks(envNeg, 'MinPeakProminence', promThreshold, 'MinPeakDistance', minDistSamples);
+
+locAll = [locPos(:); locNeg(:)];
+ampAll = [y(locPos(:)); y(locNeg(:))];
+isNegPeak = [false(numel(locPos),1); true(numel(locNeg),1)];
+[locAll, sortIdx] = sort(locAll);
+ampAll = ampAll(sortIdx);
+isNegPeak = isNegPeak(sortIdx);
+
+tAll = (locAll-1)/fs;
+envAll = env(locAll);
+
+% ------------------------
+% Detect EOL
+% ------------------------
+t_end = t(end);
+searchWindow = max(1, round(0.9*N));
+candidates = find(locAll >= searchWindow);
+idx_eol = [];
+t_eol = [];
+v_est = [];
+
+if ~isempty(candidates)
+    [~,kmax] = max(envAll(candidates));
+    chosen = candidates(kmax);
+    idx_eol = locAll(chosen);
+    t_eol = tAll(chosen);
+    if verbose
+        fprintf('EOL peak detected at t = %.6g s (sample %d)\n', t_eol, idx_eol);
+    end
+    v_est = 2 * L_total / t_eol;
+else
+    if verbose
+        fprintf('No EOL peak found in last 10%% of record. Will use v_manual if provided.\n');
+    end
+end
+
+if ~isempty(v_manual)
+    v_use = v_manual;
+    if verbose, fprintf('Using manual propagation speed v = %.3g m/s\n', v_use); end
+else
+    if isempty(v_est)
+        error('Propagation speed could not be estimated and no v_manual provided. Provide v_manual or ensure EOL reflection is present.');
+    else
+        v_use = v_est;
+        if verbose, fprintf('Estimated propagation speed from EOL: v = %.3g m/s\n', v_use); end
+    end
+end
+
+% ------------------------
+% Compute distances and classification
+% ------------------------
+nPeaks = numel(locAll);
+distances = (v_use .* tAll) / 2;
+maxEnv = max(envAll);
+if isempty(maxEnv) || maxEnv==0, maxEnv = 1e-9; end
+relAmp = envAll / maxEnv;
+
+classes = cell(nPeaks,1);
+for k = 1:nPeaks
+    a = ampAll(k);
+    r = relAmp(k);
+    if r >= 0.6
+        if a > 0
+            classes{k} = 'Open (strong)';
+        else
+            classes{k} = 'Short (strong)';
+        end
+    elseif r >= 0.25
+        if a > 0
+            classes{k} = 'Partial open / Tamper';
+        else
+            classes{k} = 'Partial short / Fault';
+        end
+    else
+        classes{k} = 'weak/reflection (likely noise)';
+    end
+end
+
+T = table(locAll, tAll, distances, ampAll, envAll, relAmp, classes, isNegPeak, ...
+    'VariableNames', {'idx','time_s','distance_m','signed_amp','env','relEnv','classification','isNegPeak'});
+
+if verbose
+    fprintf('\nDetected peaks (time(s), dist(m), class):\n');
+    for k=1:height(T)
+        fprintf('  t=%.6g s  d=%.1f m  amp=%.3g  class=%s\n', T.time_s(k), T.distance_m(k), T.signed_amp(k), T.classification{k});
+    end
+end
+
+results = struct();
+results.peaks = T;
+results.v_est = v_est;
+results.v_used = v_use;
+results.t_eol = t_eol;
+results.idx_eol = idx_eol;
+results.envelope = env;
+results.t = t;
+results.y = y;
+
+% ------------------------
+% Plot results (robust xline fallback)
+% ------------------------
+if doPlot
+    figure('Name','TDR detection','Units','normalized','Position',[0.1 0.1 0.7 0.6]);
+    subplot(2,1,1);
+    plot(t*1e6, y); grid on;
+    title('Raw received signal');
+    xlabel('Time (\mus)'); ylabel('Signal');
+    xlim([0 t(end)*1e6]);
+    hold on;
+    for k=1:height(T)
+        if T.signed_amp(k) > 0
+            plot(T.time_s(k)*1e6, T.signed_amp(k), 'r.', 'MarkerSize', 12);
+        else
+            plot(T.time_s(k)*1e6, T.signed_amp(k), 'k.', 'MarkerSize', 12);
+        end
+    end
+    hold off;
+
+    subplot(2,1,2);
+    plot(t*1e6, env); hold on; grid on;
+    title('Detected reflections');
+    xlabel('Time (\mus)'); ylabel('Envelope (abs(Hilbert)) / MF/Env');
+    xlim([0 t(end)*1e6]);
+    scatter(T.time_s*1e6, T.env, 60, 'r', 'filled');
+
+    for k=1:height(T)
+        text(T.time_s(k)*1e6, T.env(k)*1.05, sprintf('%.0fm\n%s', round(T.distance_m(k)), T.classification{k}), ...
+            'HorizontalAlignment','center','FontSize',8);
+    end
+
+    % Robust EOL marker:
+    if ~isempty(idx_eol)
+        try
+            % preferred: xline with supported label options
+            xline(t_eol*1e6, '--k', 'EOL', 'LabelOrientation', 'aligned', 'LabelHorizontalAlignment', 'center');
+        catch ME
+            % fallback: draw vertical line with plot + text
+            yl = ylim;
+            plot([t_eol t_eol]*1e6, yl, '--k', 'LineWidth', 1.2);
+            text(t_eol*1e6, yl(2)*0.95, 'EOL', 'HorizontalAlignment','center', 'VerticalAlignment','top', 'FontWeight','bold');
+            if verbose
+                warning('xline failed (%s). Drew a manual EOL line instead.', ME.message);
+            end
+        end
+    end
+    hold off;
+end
+
+end
+function results = tdr_detect_reflections_summary(simIn, varargin)
+% TDR_DETECT_REFLECTIONS_SUMMARY
+% Same behaviour as tdr_detect_reflections but prints a final concise test summary.
+%
+% Usage:
+%   results = tdr_detect_reflections_summary(out.simout,'fs',50e6,'L_total',5000);
+%
+% Options: 'fs','L_total','v_manual','minProm','plotOn','verbose'
+
+% ------------------------
+% Parse inputs
+% ------------------------
+p = inputParser;
+addRequired(p,'simIn');
+addParameter(p,'fs',50e6,@(x) isnumeric(x) && isscalar(x) && x>0);
+addParameter(p,'L_total',5000,@(x) isnumeric(x) && isscalar(x) && x>0);
+addParameter(p,'v_manual',[],@(x) isempty(x) || (isnumeric(x) && isscalar(x) && x>0));
+addParameter(p,'minProm',6,@(x) isnumeric(x) && isscalar(x) && x>0);
+addParameter(p,'plotOn',true,@islogical);
+addParameter(p,'verbose',true,@islogical);
+parse(p,simIn,varargin{:});
+fs = p.Results.fs;
+L_total = p.Results.L_total;
+v_manual = p.Results.v_manual;
+minPromFactor = p.Results.minProm;
+doPlot = p.Results.plotOn;
+verbose = p.Results.verbose;
+
+% ------------------------
+% Extract signal & time
+% ------------------------
+if istimetable(simIn) || isstruct(simIn) || isa(simIn,'timeseries')
+    if isstruct(simIn)
+        if isfield(simIn,'simout') && (isstruct(simIn.simout) || isa(simIn.simout,'timeseries'))
+            src = simIn.simout;
+        else
+            src = simIn;
+        end
+    else
+        src = simIn;
+    end
+    if isa(src,'timeseries')
+        y = double(src.Data(:));
+        t = double(src.Time(:));
+    elseif isfield(src,'Time') && isfield(src,'Data')
+        t = double(src.Time(:));
+        y = double(src.Data(:));
+    elseif isfield(src,'time') && isfield(src,'signals') && isfield(src.signals,'values')
+        t = double(src.time(:));
+        y = double(src.signals.values(:));
+    else
+        error('Could not extract Time/Data from provided simIn. Provide vector + fs instead.');
+    end
+else
+    if ~isvector(simIn)
+        error('Numeric simIn must be a vector.');
+    end
+    y = double(simIn(:));
+    N = numel(y);
+    fs = p.Results.fs;
+    t = (0:N-1).' / fs;
+end
+
+N = numel(y);
+dt = 1/fs;
+y = y - median(y);
+
+% ------------------------
+% Envelope and detection
+% ------------------------
+env = abs(hilbert(y));
+noiseFloor = median(env);
+promThreshold = max(minPromFactor * noiseFloor, 1e-9);
+
+minDistSamples = max(1, round(0.5e-6 * fs));
+[~,locPos] = findpeaks(env, 'MinPeakProminence', promThreshold, 'MinPeakDistance', minDistSamples);
+envNeg = abs(hilbert(-y));
+[~,locNeg] = findpeaks(envNeg, 'MinPeakProminence', promThreshold, 'MinPeakDistance', minDistSamples);
+
+locAll = [locPos(:); locNeg(:)];
+ampAll = [y(locPos(:)); y(locNeg(:))];
+isNegPeak = [false(numel(locPos),1); true(numel(locNeg),1)];
+[locAll, sortIdx] = sort(locAll);
+ampAll = ampAll(sortIdx);
+isNegPeak = isNegPeak(sortIdx);
+
+tAll = (locAll-1)/fs;
+envAll = env(locAll);
+
+% ------------------------
+% EOL detection & velocity
+% ------------------------
+t_end = t(end);
+searchWindow = max(1, round(0.9*N));
+candidates = find(locAll >= searchWindow);
+idx_eol = [];
+t_eol = [];
+v_est = [];
+
+if ~isempty(candidates)
+    [~,kmax] = max(envAll(candidates));
+    chosen = candidates(kmax);
+    idx_eol = locAll(chosen);
+    t_eol = tAll(chosen);
+    v_est = 2 * L_total / t_eol;
+    if verbose
+        fprintf('EOL peak at t = %.6g s (sample %d). v_est = %.3g m/s\n', t_eol, idx_eol, v_est);
+    end
+else
+    if verbose
+        fprintf('No EOL peak in last 10%% of record. Will require v_manual or fail.\n');
+    end
+end
+
+if ~isempty(v_manual)
+    v_use = v_manual;
+    if verbose, fprintf('Using manual v = %.3g m/s\n', v_use); end
+else
+    if isempty(v_est)
+        error('Cannot estimate propagation speed and no v_manual provided.');
+    else
+        v_use = v_est;
+    end
+end
+
+% ------------------------
+% Distance & classification rules
+% ------------------------
+nPeaks = numel(locAll);
+distances = (v_use .* tAll) / 2;  % meters
+maxEnv = max(envAll);
+if isempty(maxEnv) || maxEnv == 0, maxEnv = 1e-9; end
+relAmp = envAll / maxEnv;
+
+classes = cell(nPeaks,1);
+for k = 1:nPeaks
+    a = ampAll(k);
+    r = relAmp(k);
+    if r >= 0.6
+        if a > 0
+            classes{k} = 'Open (strong)';
+        else
+            classes{k} = 'Short (strong)';
+        end
+    elseif r >= 0.25
+        if a > 0
+            classes{k} = 'Partial open / Tamper';
+        else
+            classes{k} = 'Partial short / Fault';
+        end
+    else
+        classes{k} = 'weak/reflection (likely noise)';
+    end
+end
+
+T = table(locAll, tAll, distances, ampAll, envAll, relAmp, classes, isNegPeak, ...
+    'VariableNames', {'idx','time_s','distance_m','signed_amp','env','relEnv','classification','isNegPeak'});
+
+% ------------------------
+% Plot (robust)
+% ------------------------
+if doPlot
+    figure('Name','TDR detection','Units','normalized','Position',[0.1 0.1 0.7 0.6]);
+    subplot(2,1,1);
+    plot(t*1e6, y); grid on; title('Raw received signal'); xlabel('Time (\mus)'); ylabel('Signal'); xlim([0 t(end)*1e6]);
+    hold on;
+    for k=1:height(T)
+        if T.signed_amp(k) > 0
+            plot(T.time_s(k)*1e6, T.signed_amp(k), 'r.', 'MarkerSize', 12);
+        else
+            plot(T.time_s(k)*1e6, T.signed_amp(k), 'k.', 'MarkerSize', 12);
+        end
+    end
+    hold off;
+
+    subplot(2,1,2);
+    plot(t*1e6, env); hold on; grid on; title('Detected reflections'); xlabel('Time (\mus)'); ylabel('Envelope');
+    xlim([0 t(end)*1e6]);
+    scatter(T.time_s*1e6, T.env, 60, 'r', 'filled');
+    for k=1:height(T)
+        text(T.time_s(k)*1e6, T.env(k)*1.05, sprintf('%.0fm\n%s', round(T.distance_m(k)), T.classification{k}), ...
+            'HorizontalAlignment','center','FontSize',8);
+    end
+    if ~isempty(idx_eol)
+        try
+            xline(t_eol*1e6, '--k', 'EOL', 'LabelOrientation', 'aligned', 'LabelHorizontalAlignment', 'center');
+        catch ME
+            yl = ylim;
+            plot([t_eol t_eol]*1e6, yl, '--k', 'LineWidth', 1.2);
+            text(t_eol*1e6, yl(2)*0.95, 'EOL', 'HorizontalAlignment','center', 'VerticalAlignment','top', 'FontWeight','bold');
+            if verbose
+                warning('xline failed (%s). Drew manual EOL line.', ME.message);
+            end
+        end
+    end
+    hold off;
+end
+
+% ------------------------
+% FINAL SUMMARY (print at the last)
+% ------------------------
+% Filter out weak/noise reflections
+isWeak = contains(T.classification,'weak','IgnoreCase',true);
+signifIdx = find(~isWeak);
+
+% Build summary lines
+summaryLines = {};
+summaryLines{end+1} = '===== FINAL TEST RESULT =====';
+
+% EOL & velocity info
+if ~isempty(t_eol)
+    summaryLines{end+1} = sprintf('EOL detected at t = %.6g s -> round-trip time', t_eol);
+    summaryLines{end+1} = sprintf('Estimated propagation speed (v_est) = %.3g m/s  (used v = %.3g m/s)', v_est, v_use);
+else
+    summaryLines{end+1} = 'EOL NOT DETECTED in record.';
+    summaryLines{end+1} = sprintf('Using manual propagation speed v = %.3g m/s', v_use);
+end
+
+% Fence segmentation (4 equal segments assumed)
+nSegments = 4;
+segLength = L_total / nSegments;
+
+if isempty(signifIdx)
+    summaryLines{end+1} = 'RESULT: OK — no significant faults detected (all peaks are weak/noise).';
+else
+    nFaults = numel(signifIdx);
+    summaryLines{end+1} = sprintf('RESULT: ALERT — %d significant reflection(s) detected:', nFaults);
+    for ii = 1:nFaults
+        k = signifIdx(ii);
+        d = T.distance_m(k);
+        cls = T.classification{k};
+        % clamp distance
+        if d < 0, d = 0; end
+        if d > L_total, d = L_total; end
+        seg = min(nSegments, max(1, ceil(d / segLength)));
+        summaryLines{end+1} = sprintf('  - %s at %.1f m (segment %d of %d)', cls, d, seg, nSegments);
+    end
+end
+
+summaryLines{end+1} = '==============================';
+
+% Print to console
+for i=1:numel(summaryLines)
+    fprintf('%s\n', summaryLines{i});
+end
+
+% Store summary in results
+results = struct();
+results.peaks = T;
+results.v_est = v_est;
+results.v_used = v_use;
+results.t_eol = t_eol;
+results.idx_eol = idx_eol;
+results.envelope = env;
+results.t = t;
+results.y = y;
+results.summary = strjoin(summaryLines, sprintf('\n'));
+
+end
+
+res = tdr_detect_reflections(out.simout, 'fs', 50e6, 'L_total', 5000, 'plotOn', true);
